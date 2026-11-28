@@ -69,6 +69,7 @@ DONE.json: id, ok, error, outputs [{name, bytes, sha256}], seconds, where ('mola
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,6 +77,7 @@ import time
 from pathlib import Path
 
 SCHEMA = 'mr.molab.job.v1'
+ENGINE_VERSION = 2     # one up with every change: a newer engine in the store replaces the notebook's own copy
 WHISPER_PACKAGES = ['faster-whisper==1.2.1', 'ctranslate2==4.7.2', 'av==17.0.1', 'onnxruntime==1.26.0',
                     'tokenizers==0.22.2', 'nvidia-cublas-cu12', 'nvidia-cudnn-cu12==9.*', 'huggingface_hub']
 
@@ -204,6 +206,29 @@ def jobs(store, kind=None):
     return sorted(out, key=lambda m: (str(m.get('created')), str(m.get('id'))))
 
 
+# ---------------------------------------------------------------- the engine itself
+def engine_version(src):
+    """The ENGINE_VERSION written in an engine's source (bytes or text); 0 when there is none."""
+    if isinstance(src, (bytes, bytearray)):
+        src = src.decode('utf-8', 'replace')
+    m = re.search(r'^ENGINE_VERSION = (\d+)', src or '', re.M)
+    return int(m.group(1)) if m else 0
+
+
+def newer_engine(store, here=None):
+    """A newer engine that the laptop put in the store (engine/mr_molab.py) replaces this file, so a fix reaches
+    molab without a new copy of the notebook. The caller reloads the module. Returns the new version, or 0."""
+    src = store.read('engine/mr_molab.py')
+    if not src or engine_version(src) <= ENGINE_VERSION:
+        return 0
+    try:
+        compile(src, 'mr_molab.py', 'exec')
+    except SyntaxError:
+        return 0
+    Path(here or __file__).write_bytes(src)
+    return engine_version(src)
+
+
 # ---------------------------------------------------------------- one job
 def run_one(store, manifest, work, progress=None, runners=None, where='molab', python=None):
     """One job, start to end: its inputs (checked), the runner, the outputs and DONE.json into the outbox in one step.
@@ -293,6 +318,58 @@ def write_transcript(out_dir, rows, language, duration, model, device):
         encoding='utf-8')
 
 
+RATE = 16000
+
+
+def load_sound(path, rate=RATE):
+    """A sound or video file as mono float32 numbers at 16 kHz (what Whisper takes). Read with PyAV like
+    faster-whisper does, but without the open() argument that newer PyAV no longer has (molab, 28 Nov 2026:
+    "open() got an unexpected keyword argument 'metadata_errors'"); ffmpeg when PyAV cannot read the file."""
+    import numpy as np
+    try:
+        return _sound_av(path, rate, np)
+    except Exception:                                                             # noqa: BLE001
+        ff = shutil.which('ffmpeg')
+        if not ff:
+            try:
+                import imageio_ffmpeg
+                ff = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:                                                     # noqa: BLE001
+                ff = None
+        if not ff:
+            raise
+        return _sound_ffmpeg(path, rate, np, ff)
+
+
+def _sound_av(path, rate, np, av=None):
+    if av is None:
+        import av
+    parts = []
+    resampler = av.audio.resampler.AudioResampler(format='s16', layout='mono', rate=rate)
+    with av.open(str(path), mode='r') as box:
+        frames = box.decode(audio=0)
+        while True:
+            try:
+                frame = next(frames)
+            except StopIteration:
+                break
+            except av.error.InvalidDataError:                                    # a broken frame: skipped
+                continue
+            parts.extend(f.to_ndarray().reshape(-1) for f in resampler.resample(frame))
+        parts.extend(f.to_ndarray().reshape(-1) for f in resampler.resample(None))
+    if not parts:
+        raise ValueError('no sound in the file')
+    return np.concatenate(parts).astype(np.float32) / 32768.0
+
+
+def _sound_ffmpeg(path, rate, np, ff, run=subprocess.run):
+    r = run([ff, '-nostdin', '-v', 'error', '-i', str(path), '-vn', '-ac', '1', '-ar', str(rate), '-f', 's16le', '-'],
+            capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        raise RuntimeError('ffmpeg could not read the sound: ' + r.stderr.decode('utf-8', 'replace')[-200:])
+    return np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768.0
+
+
 def whisper_file(audio, out_dir, lang='auto', model='large-v3', compute='float16', need_gpu=True):
     """Run in its own process (the NVIDIA library folders are set for it): one sound file -> transcript.json / .txt /
     .srt. Prints PROGRESS lines. With need_gpu the processor is never used instead (hours of slow work, unseen)."""
@@ -305,7 +382,7 @@ def whisper_file(audio, out_dir, lang='auto', model='large-v3', compute='float16
             print(f'ERROR the speech model did not load on the graphics card: {exc}'[:300], flush=True)
             return 3
         device, m = 'cpu', WhisperModel(model, device='cpu', compute_type='int8')
-    segs, info = m.transcribe(str(audio), language=None if lang in ('', 'auto', None) else lang, vad_filter=True,
+    segs, info = m.transcribe(load_sound(audio), language=None if lang in ('', 'auto', None) else lang, vad_filter=True,
                               beam_size=5)
     rows = []
     for s in segs:
@@ -376,6 +453,11 @@ def _(mo, mr_molab, os, time):
             "Never type them into a cell: anyone with this notebook's link can read its code."
         ),
     )
+    store = mr_molab.HFStore(os.environ["HF_REPO"], os.environ["HF_TOKEN"])
+    if mr_molab.newer_engine(store):      # a fix the laptop sent: this notebook needs no new copy for it
+        import importlib as _il
+
+        _il.reload(mr_molab)
     card_name = mr_molab.gpu()
     mo.stop(
         not card_name,
@@ -385,12 +467,11 @@ def _(mo, mr_molab, os, time):
         not mr_molab.ensure(),
         mo.md("## The speech packages could not be installed\n\nNothing was done. Tell Claude what this page shows."),
     )
-    store = mr_molab.HFStore(os.environ["HF_REPO"], os.environ["HF_TOKEN"])
     started = time.time()
     _waiting = mr_molab.jobs(store, KIND)
     mo.md(
         f"Graphics card: **{card_name}**. {len(_waiting)} file(s) wait, "
-        f"{sum(j.get('units') or 0 for j in _waiting):.0f} minutes of sound."
+        f"{sum(j.get('units') or 0 for j in _waiting):.0f} minutes of sound. (engine {mr_molab.ENGINE_VERSION})"
     )
     return AUTOSTART, KIND, SESSION_MINUTES, started, store
 
