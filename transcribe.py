@@ -77,7 +77,7 @@ import time
 from pathlib import Path
 
 SCHEMA = 'mr.molab.job.v1'
-ENGINE_VERSION = 2     # one up with every change: a newer engine in the store replaces the notebook's own copy
+ENGINE_VERSION = 3     # one up with every change: a newer engine in the store replaces the notebook's own copy
 WHISPER_PACKAGES = ['faster-whisper==1.2.1', 'ctranslate2==4.7.2', 'av==17.0.1', 'onnxruntime==1.26.0',
                     'tokenizers==0.22.2', 'nvidia-cublas-cu12', 'nvidia-cudnn-cu12==9.*', 'huggingface_hub']
 
@@ -265,30 +265,58 @@ def run_one(store, manifest, work, progress=None, runners=None, where='molab', p
 
 
 # ---------------------------------------------------------------- transcribe: speech to text (Whisper large-v3)
+GPU_LIBS = {'libcublas.so.12': 'nvidia-cublas-cu12', 'libcudnn.so.9': 'nvidia-cudnn-cu12==9.*'}
+
+
 def nvidia_lib_path():
-    """The folders of the NVIDIA libraries that came with pip (for faster-whisper on Linux)."""
+    """The folders of the NVIDIA libraries that came with pip, and the machine's CUDA folder (for faster-whisper on
+    Linux; the speech step gets them in LD_LIBRARY_PATH)."""
     import site
     dirs = []
-    for base in site.getsitepackages() + [site.getusersitepackages()]:
-        for sub in ('nvidia/cublas/lib', 'nvidia/cudnn/lib', 'nvidia/cuda_runtime/lib', 'nvidia/cuda_nvrtc/lib'):
-            if (Path(base) / sub).is_dir():
-                dirs.append(str(Path(base) / sub))
+    bases = list(getattr(site, 'getsitepackages', lambda: [])()) + [site.getusersitepackages()]
+    for base in bases:
+        for d in sorted((Path(base) / 'nvidia').glob('*/lib')):
+            if d.is_dir() and str(d) not in dirs:
+                dirs.append(str(d))
+    cuda = os.environ.get('CUDA_HOME') or os.environ.get('CUDA_PATH')
+    for sub in ('lib64', 'lib'):
+        if cuda and (Path(cuda) / sub).is_dir():
+            dirs.append(str(Path(cuda) / sub))
     return dirs
 
 
-def ensure(packages=None, python=None, check='faster_whisper', run=subprocess.run):
-    """The speech packages are there (installed once per session when they are missing). True when ready."""
-    python = python or sys.executable
-    if run([python, '-c', f'import {check}'], capture_output=True).returncode == 0:
-        return True
-    packages = packages or WHISPER_PACKAGES
-    for cmd in ([python, '-m', 'pip', 'install', '-q', *packages], ['uv', 'pip', 'install', '--python', python, *packages]):
+def missing_gpu_libs(dirs=None, ldconfig=None):
+    """The GPU libraries faster-whisper needs on Linux (cuBLAS 12, cuDNN 9) that are in none of the library folders.
+    molab, 28 Nov 2026: faster-whisper was there but "libcublas.so.12 is not found", so the import alone is no proof."""
+    if os.name == 'nt':
+        return []
+    dirs = nvidia_lib_path() if dirs is None else dirs
+    if ldconfig is None:
         try:
-            if run(cmd, capture_output=True).returncode == 0:
-                break
-        except OSError:
-            continue
-    return run([python, '-c', f'import {check}'], capture_output=True).returncode == 0
+            ldconfig = subprocess.run(['ldconfig', '-p'], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            ldconfig = ''
+    return [lib for lib in GPU_LIBS if lib not in ldconfig and not any(any(Path(d).glob(lib + '*')) for d in dirs)]
+
+
+def ensure(packages=None, python=None, check='faster_whisper', run=subprocess.run, missing=None):
+    """The speech packages and the GPU libraries are there (installed once per session when they are missing).
+    True when ready."""
+    python, missing = python or sys.executable, missing or missing_gpu_libs
+
+    def ok():
+        return run([python, '-c', f'import {check}'], capture_output=True).returncode == 0
+
+    need = [] if ok() else list(packages or WHISPER_PACKAGES)
+    need += [GPU_LIBS[lib] for lib in missing() if GPU_LIBS[lib] not in need]
+    if need:
+        for cmd in ([python, '-m', 'pip', 'install', '-q', *need], ['uv', 'pip', 'install', '--python', python, *need]):
+            try:
+                if run(cmd, capture_output=True).returncode == 0:
+                    break
+            except OSError:
+                continue
+    return ok() and not missing()
 
 
 def gpu():
